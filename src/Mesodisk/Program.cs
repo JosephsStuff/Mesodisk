@@ -90,6 +90,7 @@ namespace Mesodisk
         public string PartitionStyle;
         public string Label;
         public bool Fallback;
+        public bool SkipTrim;
         public string SkipReason = "";
     }
 
@@ -304,6 +305,7 @@ namespace Mesodisk
         private ComboBox partitionCombo;
         private CheckBox fallbackCheck;
         private CheckBox usbOnlyCheck;
+        private CheckBox skipTrimCheck;
         private Panel bannerPanel;
         private Panel bannerStripe;
         private Label bannerTitle;
@@ -540,6 +542,10 @@ namespace Mesodisk
             settings.Controls.Add(fallbackCheck);
             usbOnlyCheck = SettingCheck("Only USB / SD / MMC disks", x, 220, false);
             settings.Controls.Add(usbOnlyCheck);
+            x += 232;
+            skipTrimCheck = SettingCheck("Skip TRIM (USB SSDs that disconnect)", x, 280, false);
+            new ToolTip().SetToolTip(skipTrimCheck, "Some USB SSD enclosures reset when Windows sends a whole-drive TRIM during formatting.\r\nWhen ticked, Mesodisk turns Windows' TRIM-on-delete setting off only while it formats, then turns it back on.");
+            settings.Controls.Add(skipTrimCheck);
 
             fileSystemCombo.SelectedIndexChanged += delegate { fallbackCheck.Enabled = !armed && Convert.ToString(fileSystemCombo.SelectedItem) == "FAT32"; UpdateBanner(); };
             labelBox.TextChanged += delegate { UpdateBanner(); };
@@ -864,6 +870,7 @@ namespace Mesodisk
             }
 
             Diag.Block("startup", "Environment:", Diag.Environment());
+            TrimControl.RestoreIfNeeded("left over from a previous run");
             foreach (DiskInfo disk in startupDisks)
             {
                 Diag.Add("startup", "Protected: " + Diag.DescribeDisk(disk));
@@ -904,6 +911,7 @@ namespace Mesodisk
 
             pollTimer.Stop();
             clockTimer.Stop();
+            TrimControl.RestoreIfNeeded("Mesodisk closing");
         }
 
         // ------------------------------------------------------------------ Arming
@@ -934,7 +942,8 @@ namespace Mesodisk
                 "Mesodisk will ERASE every new disk you insert and format it as:\r\n\r\n" +
                 "    File system:  " + fs + (fs == "FAT32" && fallbackCheck.Checked ? "  (exFAT if FAT32 fails)" : "") + "\r\n" +
                 "    Label:  " + label + "\r\n" +
-                "    Partition:  " + Convert.ToString(partitionCombo.SelectedItem) + "\r\n\r\n" +
+                "    Partition:  " + Convert.ToString(partitionCombo.SelectedItem) + "\r\n" +
+                (skipTrimCheck.Checked ? "    Skip TRIM:  on (Windows TRIM is switched off only while formatting)\r\n" : "") + "\r\n" +
                 "The " + ProtectedCount().ToString(CultureInfo.InvariantCulture) + " disk(s) that were connected when Mesodisk started are protected.\r\n" +
                 "Mesodisk disarms itself after " + IdleMinutes.ToString(CultureInfo.InvariantCulture) + " minutes without a new disk.\r\n\r\nArm now?";
 
@@ -968,6 +977,7 @@ namespace Mesodisk
             partitionCombo.Enabled = canEdit;
             fallbackCheck.Enabled = canEdit && SelectedFileSystem() == "FAT32";
             usbOnlyCheck.Enabled = canEdit;
+            skipTrimCheck.Enabled = canEdit;
             armButton.Text = armed ? "DISARM" : "ARM";
             armButton.BackColor = armed ? Palette.Grey : Palette.Orange;
             armButton.Enabled = isAdmin && startupCaptured;
@@ -1214,6 +1224,7 @@ namespace Mesodisk
             request.PartitionStyle = DiskService.GetPartitionStyleForDisk(disk, Convert.ToString(partitionCombo.SelectedItem, CultureInfo.InvariantCulture));
             request.Label = DiskService.SanitizeVolumeLabel(labelBox.Text, request.FileSystem);
             request.Fallback = fallbackCheck.Checked;
+            request.SkipTrim = skipTrimCheck.Checked;
             return request;
         }
 
@@ -1224,7 +1235,7 @@ namespace Mesodisk
             Diag.BeginJob((request.IsRescan ? "Rescan" : request.Format ? "Format + check" : "Check only") + " Disk " + request.Disk.Number.ToString(CultureInfo.InvariantCulture) + " at " + DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture));
             Diag.Add("job", "Disk: " + Diag.DescribeDisk(request.Disk));
             Diag.Add("job", "Request: format " + request.Format + ", fs " + request.FileSystem + ", label '" + request.Label + "', style " + request.PartitionStyle +
-                ", fallback " + request.Fallback + ", armed " + armed + (String.IsNullOrEmpty(request.SkipReason) ? "" : ", skip: " + request.SkipReason));
+                ", fallback " + request.Fallback + ", skip-trim " + request.SkipTrim + ", armed " + armed + (String.IsNullOrEmpty(request.SkipReason) ? "" : ", skip: " + request.SkipReason));
             busy = true;
             activeNumber = request.Disk.Number;
             busyDisk = request.Disk;
@@ -1271,13 +1282,30 @@ namespace Mesodisk
                     }
 
                     result.FormatAttempted = true;
-                    FormatResult format = DiskFormatter.FormatDisk(request.Disk, request.FileSystem, request.PartitionStyle, request.Label);
-                    // Only a real failure on a disk that is still connected triggers the exFAT fallback.
-                    if (!format.Success && !format.Disconnected && request.Fallback && String.Equals(request.FileSystem, "FAT32", StringComparison.OrdinalIgnoreCase))
+                    string trimNote = request.SkipTrim ? TrimControl.DisableForFormat() : "";
+                    FormatResult format;
+                    try
                     {
-                        Step("FAT32 failed (common above 32 GB). Formatting as exFAT…");
-                        format = DiskFormatter.FormatDisk(request.Disk, "exFAT", request.PartitionStyle, request.Label);
-                        format.FallbackUsed = format.Success;
+                        format = DiskFormatter.FormatDisk(request.Disk, request.FileSystem, request.PartitionStyle, request.Label);
+                        // Only a real failure on a disk that is still connected triggers the exFAT fallback.
+                        if (!format.Success && !format.Disconnected && request.Fallback && String.Equals(request.FileSystem, "FAT32", StringComparison.OrdinalIgnoreCase))
+                        {
+                            Step("FAT32 failed (common above 32 GB). Formatting as exFAT…");
+                            format = DiskFormatter.FormatDisk(request.Disk, "exFAT", request.PartitionStyle, request.Label);
+                            format.FallbackUsed = format.Success;
+                        }
+                    }
+                    finally
+                    {
+                        if (request.SkipTrim)
+                        {
+                            TrimControl.RestoreIfNeeded("format finished");
+                        }
+                    }
+
+                    if (trimNote.Length > 0)
+                    {
+                        format.Warnings.Insert(0, trimNote);
                     }
 
                     if (format.Disconnected)
@@ -1887,6 +1915,7 @@ namespace Mesodisk
                     else if (key == "Partition" && partitionCombo.Items.Contains(value)) partitionCombo.SelectedItem = value;
                     else if (key == "Fallback") fallbackCheck.Checked = value == "1";
                     else if (key == "UsbOnly") usbOnlyCheck.Checked = value == "1";
+                    else if (key == "SkipTrim") skipTrimCheck.Checked = value == "1";
                 }
 
                 Diag.Add("settings", "Loaded " + path + ": fs " + SelectedFileSystem() + ", label '" + labelBox.Text + "'");
@@ -1909,7 +1938,8 @@ namespace Mesodisk
                     "Label=" + labelBox.Text,
                     "Partition=" + Convert.ToString(partitionCombo.SelectedItem, CultureInfo.InvariantCulture),
                     "Fallback=" + (fallbackCheck.Checked ? "1" : "0"),
-                    "UsbOnly=" + (usbOnlyCheck.Checked ? "1" : "0")
+                    "UsbOnly=" + (usbOnlyCheck.Checked ? "1" : "0"),
+                    "SkipTrim=" + (skipTrimCheck.Checked ? "1" : "0")
                 });
             }
             catch (Exception ex)
@@ -2025,7 +2055,9 @@ namespace Mesodisk
             b.AppendLine("CrystalDiskInfo: " + cdiStatus + " | " + cdiDetail + " | version " + CdiRunner.Version);
             b.AppendLine("smartctl:        " + (String.IsNullOrEmpty(smartCtlPath) ? "not found" : smartCtlPath));
             b.AppendLine("Settings:        fs " + SelectedFileSystem() + ", label '" + labelBox.Text + "', partition " + Convert.ToString(partitionCombo.SelectedItem) +
-                ", fallback " + fallbackCheck.Checked + ", usb-only " + usbOnlyCheck.Checked + ", armed " + armed + ", busy " + busy);
+                ", fallback " + fallbackCheck.Checked + ", usb-only " + usbOnlyCheck.Checked + ", skip-trim " + skipTrimCheck.Checked + ", armed " + armed + ", busy " + busy);
+            int? trimSetting = TrimControl.Query();
+            b.AppendLine("Windows TRIM:    DisableDeleteNotify " + (trimSetting.HasValue ? trimSetting.Value.ToString(CultureInfo.InvariantCulture) + (trimSetting.Value == 0 ? " (TRIM on)" : " (TRIM off)") : "unknown"));
             b.AppendLine("Detection:       startup captured " + startupCaptured + ", api " + startupSource + ", queue " + pending.Count.ToString(CultureInfo.InvariantCulture));
             b.AppendLine();
             b.AppendLine("---- Protected disks (present at launch) ----");
