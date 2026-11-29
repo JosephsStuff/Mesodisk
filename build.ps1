@@ -118,11 +118,9 @@ $cscArgs = @(
     "/reference:System.Web.Extensions.dll",
     "/reference:System.Windows.Forms.dll",
     "/reference:$(Join-Path $Fw 'System.IO.Compression.dll')",
-    (Join-Path $Src "Program.cs"),
-    (Join-Path $Src "DiskCore.cs"),
-    (Join-Path $Src "CrystalDiskInfo.cs"),
     $versionFile
 )
+$cscArgs += (Get-ChildItem (Join-Path $Src "*.cs") | Sort-Object Name).FullName
 & $Csc @cscArgs
 if ($LASTEXITCODE -ne 0) { throw "Compilation failed (csc exit code $LASTEXITCODE)." }
 

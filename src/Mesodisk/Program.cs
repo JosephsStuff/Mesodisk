@@ -30,6 +30,18 @@ namespace Mesodisk
         {
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += delegate(object s, ThreadExceptionEventArgs e)
+            {
+                Diag.Error("crash", "UI thread", e.Exception);
+                string path = Diag.Save(Diag.Environment() + "\r\n" + Diag.SessionTail(400), "mesodisk-crash-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + ".txt");
+                MessageBox.Show("Mesodisk hit an unexpected error:\r\n\r\n" + e.Exception.Message + "\r\n\r\nA debug log was saved to:\r\n" + path + "\r\n\r\nThe Debug report tab also has the details.", "Mesodisk error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            };
+            AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs e)
+            {
+                Diag.Error("crash", "background thread", e.ExceptionObject as Exception);
+                Diag.Save(Diag.Environment() + "\r\n" + Diag.SessionTail(400), "mesodisk-crash-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + ".txt");
+            };
             Application.Run(new MainForm());
         }
     }
@@ -301,6 +313,13 @@ namespace Mesodisk
         private TextBox logBox;
         private Label smartEmptyLabel;
         private Label footerLabel;
+        private Button debugTabButton;
+        private Panel debugPanel;
+        private TextBox debugBox;
+        private Button bannerDebugButton;
+        private readonly List<DiskInfo> startupDisks = new List<DiskInfo>();
+        private string cdiDetail = "";
+        private string lastDebugPath = "";
         private System.Windows.Forms.Timer pollTimer;
         private System.Windows.Forms.Timer clockTimer;
 
@@ -402,6 +421,7 @@ namespace Mesodisk
             content.Controls.Add(smartEmptyLabel);
             content.Controls.Add(reportBox);
             content.Controls.Add(logBox);
+            content.Controls.Add(BuildDebugPanel());
 
             Panel tabs = new Panel();
             tabs.Dock = DockStyle.Top;
@@ -413,6 +433,8 @@ namespace Mesodisk
             tabs.Controls.Add(smartTabButton);
             tabs.Controls.Add(reportTabButton);
             tabs.Controls.Add(logTabButton);
+            debugTabButton = TabButton("Debug report", 570);
+            tabs.Controls.Add(debugTabButton);
 
             right.Controls.Add(content);
             right.Controls.Add(tabs);
@@ -461,6 +483,12 @@ namespace Mesodisk
             formatNowButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             formatNowButton.Click += FormatNowButton_Click;
             bannerPanel.Controls.Add(formatNowButton);
+
+            bannerDebugButton = FlatButton("Copy debug report", Palette.Input);
+            bannerDebugButton.Size = new Size(160, 36);
+            bannerDebugButton.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            bannerDebugButton.Click += delegate { CopyDebugReport(); };
+            bannerPanel.Controls.Add(bannerDebugButton);
             bannerPanel.Resize += delegate { LayoutBannerButtons(); };
 
             Panel bannerWrap = new Panel();
@@ -626,7 +654,7 @@ namespace Mesodisk
 
         private void ShowTab(Button tab)
         {
-            foreach (Button b in new Button[] { smartTabButton, reportTabButton, logTabButton })
+            foreach (Button b in new Button[] { smartTabButton, reportTabButton, logTabButton, debugTabButton })
             {
                 bool active = b == tab;
                 b.BackColor = active ? Palette.Card : Palette.Surface;
@@ -637,6 +665,11 @@ namespace Mesodisk
             smartEmptyLabel.Visible = tab == smartTabButton;
             reportBox.Visible = tab == reportTabButton;
             logBox.Visible = tab == logTabButton;
+            debugPanel.Visible = tab == debugTabButton;
+            if (debugPanel.Visible)
+            {
+                SetDebugText(BuildDebugReport(lastResult));
+            }
             if (smartList.Visible)
             {
                 smartEmptyLabel.SendToBack();
@@ -702,8 +735,20 @@ namespace Mesodisk
         {
             int right = bannerPanel.Width - 16;
             rescanButton.Location = new Point(right - rescanButton.Width, 21);
-            formatNowButton.Location = new Point(rescanButton.Left - formatNowButton.Width - 10, 21);
-            int textRight = (formatNowButton.Visible ? formatNowButton.Left : rescanButton.Visible ? rescanButton.Left : right) - 16;
+            int next = rescanButton.Visible ? rescanButton.Left - 10 : right;
+            bannerDebugButton.Location = new Point(next - bannerDebugButton.Width, 21);
+            if (bannerDebugButton.Visible)
+            {
+                next = bannerDebugButton.Left - 10;
+            }
+
+            formatNowButton.Location = new Point(next - formatNowButton.Width, 21);
+            if (formatNowButton.Visible)
+            {
+                next = formatNowButton.Left - 10;
+            }
+
+            int textRight = next - 6;
             bannerTitle.Width = Math.Max(200, textRight - bannerTitle.Left);
             bannerDetail.Width = Math.Max(200, textRight - bannerDetail.Left);
         }
@@ -753,6 +798,8 @@ namespace Mesodisk
 
                 startupSource = disks[0].Source;
                 startupDiskCount = disks.Count;
+                startupDisks.Clear();
+                startupDisks.AddRange(disks);
                 foreach (DiskInfo disk in disks)
                 {
                     RememberStartupDisk(disk);
@@ -807,10 +854,17 @@ namespace Mesodisk
                 AddLog("Not running as Administrator: formatting and S.M.A.R.T. reads are disabled.");
             }
 
+            Diag.Block("startup", "Environment:", Diag.Environment());
+            foreach (DiskInfo disk in startupDisks)
+            {
+                Diag.Add("startup", "Protected: " + Diag.DescribeDisk(disk));
+            }
+
             Thread warmup = new Thread(delegate()
             {
                 string message;
                 string directory = CdiRunner.ResolveDirectory(out message);
+                cdiDetail = String.IsNullOrEmpty(directory) ? "not found: " + message : directory + "\\" + CdiRunner.ExecutableName();
                 string status = String.IsNullOrEmpty(directory) ? "CrystalDiskInfo: NOT FOUND (using Windows health fallback)" : "CrystalDiskInfo: ready";
                 SafeInvoke(delegate
                 {
@@ -1142,6 +1196,10 @@ namespace Mesodisk
 
         private void StartJob(JobRequest request)
         {
+            Diag.BeginJob((request.IsRescan ? "Rescan" : request.Format ? "Format + check" : "Check only") + " Disk " + request.Disk.Number.ToString(CultureInfo.InvariantCulture) + " at " + DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture));
+            Diag.Add("job", "Disk: " + Diag.DescribeDisk(request.Disk));
+            Diag.Add("job", "Request: format " + request.Format + ", fs " + request.FileSystem + ", label '" + request.Label + "', style " + request.PartitionStyle +
+                ", fallback " + request.Fallback + ", armed " + armed + (String.IsNullOrEmpty(request.SkipReason) ? "" : ", skip: " + request.SkipReason));
             busy = true;
             activeNumber = request.Disk.Number;
             busyDisk = request.Disk;
@@ -1245,6 +1303,13 @@ namespace Mesodisk
             catch (Exception ex)
             {
                 result.Error = ex.Message;
+                Diag.Error("job", "RunJob", ex);
+            }
+
+            Diag.Add("job", "After: " + Diag.DescribeDisk(result.After) + " | volume " + Diag.DescribeVolume(result.Volume));
+            if (result.Cdi == null)
+            {
+                Diag.Add("job", "CrystalDiskInfo gave no data: " + result.CdiError + (result.Fallback != null ? " | fallback " + result.Fallback.Source + ": " + result.Fallback.Overall : ""));
             }
 
             result.Finished = DateTime.Now;
@@ -1306,6 +1371,15 @@ namespace Mesodisk
             lastResult = result;
             lastResultRemoved = now == null;
             LogResult(result);
+            lastDebugPath = Diag.Save(BuildDebugReport(result), "mesodisk-" + result.Finished.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-disk" + number.ToString(CultureInfo.InvariantCulture) + ".txt");
+            if (!String.IsNullOrEmpty(lastDebugPath))
+            {
+                Diag.Add("job", "Debug report saved to " + lastDebugPath);
+            }
+            if (debugPanel.Visible)
+            {
+                SetDebugText(BuildDebugReport(result));
+            }
             ShowResult(result);
             UpdatePill();
             UpdateBanner();
@@ -1709,6 +1783,7 @@ namespace Mesodisk
 
             formatNowButton.Visible = showFormatNow && !busy;
             rescanButton.Visible = showRescan && !busy;
+            bannerDebugButton.Visible = lastResult != null && !busy;
             LayoutBannerButtons();
         }
 
@@ -1734,11 +1809,187 @@ namespace Mesodisk
                 (String.IsNullOrEmpty(smartCtlPath) ? "" : "     smartctl fallback ✓");
         }
 
+        // ------------------------------------------------------------------ Debug report
+
+        private Panel BuildDebugPanel()
+        {
+            debugPanel = new Panel();
+            debugPanel.Dock = DockStyle.Fill;
+            debugPanel.Visible = false;
+            debugPanel.BackColor = Palette.Card;
+
+            debugBox = MakeTextView();
+            debugBox.Visible = true;
+            debugBox.Font = new Font("Consolas", 9f);
+
+            Panel bar = new Panel();
+            bar.Dock = DockStyle.Top;
+            bar.Height = 52;
+            bar.BackColor = Palette.Card;
+
+            Button copy = FlatButton("Copy debug report", Palette.Orange);
+            copy.ForeColor = Color.FromArgb(26, 14, 0);
+            copy.Location = new Point(12, 9);
+            copy.Size = new Size(170, 34);
+            copy.Click += delegate { CopyDebugReport(); };
+            bar.Controls.Add(copy);
+
+            Button save = FlatButton("Save as…", Palette.Input);
+            save.Location = new Point(192, 9);
+            save.Size = new Size(110, 34);
+            save.Click += delegate { SaveDebugReport(); };
+            bar.Controls.Add(save);
+
+            Button folder = FlatButton("Open log folder", Palette.Input);
+            folder.Location = new Point(312, 9);
+            folder.Size = new Size(140, 34);
+            folder.Click += delegate
+            {
+                try
+                {
+                    System.IO.Directory.CreateDirectory(Diag.LogFolder());
+                    Process.Start("explorer.exe", "\"" + Diag.LogFolder() + "\"");
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(ex.Message, "Mesodisk", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            };
+            bar.Controls.Add(folder);
+
+            Label hint = new Label();
+            hint.Text = "Paste this into Claude to debug a problem. A copy of each disk's report is saved in the log folder.";
+            hint.ForeColor = Palette.Muted;
+            hint.Location = new Point(466, 17);
+            hint.AutoSize = true;
+            bar.Controls.Add(hint);
+
+            debugPanel.Controls.Add(debugBox);
+            debugPanel.Controls.Add(bar);
+            return debugPanel;
+        }
+
+        private void SetDebugText(string text)
+        {
+            debugBox.Text = text;
+            debugBox.SelectionStart = 0;
+            debugBox.SelectionLength = 0;
+            debugBox.ScrollToCaret();
+        }
+
+        private void CopyDebugReport()
+        {
+            string text = BuildDebugReport(lastResult);
+            try
+            {
+                Clipboard.SetText(text);
+                AddLog("Debug report copied to the clipboard (" + text.Length.ToString(CultureInfo.InvariantCulture) + " characters). Paste it into Claude.");
+                MessageBox.Show("Debug report copied. Paste it into your chat with Claude.", "Mesodisk", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                string path = Diag.Save(text, "mesodisk-debug-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + ".txt");
+                MessageBox.Show("Could not use the clipboard (" + ex.Message + "). The report was saved to:\r\n" + path, "Mesodisk", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
+        private void SaveDebugReport()
+        {
+            using (SaveFileDialog dialog = new SaveFileDialog())
+            {
+                dialog.FileName = "mesodisk-debug-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + ".txt";
+                dialog.Filter = "Text file (*.txt)|*.txt";
+                if (dialog.ShowDialog(this) == DialogResult.OK)
+                {
+                    System.IO.File.WriteAllText(dialog.FileName, BuildDebugReport(lastResult), new UTF8Encoding(false));
+                }
+            }
+        }
+
+        private string BuildDebugReport(JobResult r)
+        {
+            StringBuilder b = new StringBuilder();
+            b.AppendLine("==================== MESODISK DEBUG REPORT ====================");
+            b.AppendLine("Generated:       " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+            b.Append(Diag.Environment());
+            b.AppendLine("Administrator:   " + isAdmin);
+            b.AppendLine("CrystalDiskInfo: " + cdiStatus + " | " + cdiDetail + " | version " + CdiRunner.Version);
+            b.AppendLine("smartctl:        " + (String.IsNullOrEmpty(smartCtlPath) ? "not found" : smartCtlPath));
+            b.AppendLine("Settings:        fs " + SelectedFileSystem() + ", label '" + labelBox.Text + "', partition " + Convert.ToString(partitionCombo.SelectedItem) +
+                ", fallback " + fallbackCheck.Checked + ", usb-only " + usbOnlyCheck.Checked + ", armed " + armed + ", busy " + busy);
+            b.AppendLine("Detection:       startup captured " + startupCaptured + ", api " + startupSource + ", queue " + pending.Count.ToString(CultureInfo.InvariantCulture));
+            b.AppendLine();
+            b.AppendLine("---- Protected disks (present at launch) ----");
+            foreach (DiskInfo disk in startupDisks)
+            {
+                b.AppendLine(Diag.DescribeDisk(disk));
+            }
+
+            b.AppendLine();
+            b.AppendLine("---- Disks now ----");
+            try
+            {
+                foreach (DiskInfo disk in SortedDisks(DiskService.EnumerateDisks()))
+                {
+                    b.AppendLine(Diag.DescribeDisk(disk));
+                }
+            }
+            catch (Exception ex)
+            {
+                b.AppendLine("Could not enumerate disks: " + ex);
+            }
+
+            b.AppendLine();
+            if (r == null)
+            {
+                b.AppendLine("---- No disk processed yet this session ----");
+            }
+            else
+            {
+                b.AppendLine("---- Last disk ----");
+                b.AppendLine("Before:          " + Diag.DescribeDisk(r.Disk));
+                b.AppendLine("After:           " + Diag.DescribeDisk(r.After));
+                b.AppendLine("Request:         format " + r.Request.Format + ", rescan " + r.Request.IsRescan + ", fs " + r.Request.FileSystem + ", label '" + r.Request.Label + "', style " + r.Request.PartitionStyle);
+                b.AppendLine("Skip reason:     " + r.SkipReason);
+                if (r.Format != null)
+                {
+                    b.AppendLine("Format:          success " + r.Format.Success + ", verified " + r.Format.Verified + ", fs " + r.Format.FileSystem + ", fallback used " + r.Format.FallbackUsed);
+                    b.AppendLine("Failure reason:  " + r.Format.FailureReason);
+                    foreach (string warning in r.Format.Warnings)
+                    {
+                        b.AppendLine("Warning:         " + warning);
+                    }
+                }
+
+                b.AppendLine("Volume:          " + Diag.DescribeVolume(r.Volume));
+                b.AppendLine("Health:          " + r.HealthStatus + (r.HealthPercent.HasValue ? " " + r.HealthPercent.Value.ToString(CultureInfo.InvariantCulture) + "%" : "") +
+                    " via " + (r.Cdi != null ? "CrystalDiskInfo (" + r.Cdi.Index.ToString("00", CultureInfo.InvariantCulture) + ")" : "fallback: " + r.CdiError));
+                b.AppendLine("Error:           " + r.Error);
+                b.AppendLine("Duration:        " + ((int)(r.Finished - r.Started).TotalSeconds).ToString(CultureInfo.InvariantCulture) + " s");
+                b.AppendLine();
+                b.AppendLine("---- Step-by-step log for this disk ----");
+                b.AppendLine(Diag.JobLog());
+                b.AppendLine();
+                if (r.Cdi != null)
+                {
+                    b.AppendLine("---- CrystalDiskInfo section for this disk ----");
+                    b.AppendLine(r.Cdi.RawSection);
+                    b.AppendLine();
+                }
+            }
+
+            b.AppendLine("---- Recent session events ----");
+            b.AppendLine(Diag.SessionTail(80));
+            b.AppendLine("==================== END OF REPORT ====================");
+            return b.ToString();
+        }
+
         // ------------------------------------------------------------------ Helpers
 
         private void AddLog(string message)
         {
             logBox.AppendText("[" + DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + "] " + message + Environment.NewLine);
+            Diag.Add("log", message);
         }
 
         private void SafeInvoke(MethodInvoker action)

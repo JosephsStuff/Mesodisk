@@ -1,4 +1,4 @@
-// Mesodisk - CrystalDiskInfo integration.
+﻿// Mesodisk - CrystalDiskInfo integration.
 // CrystalDiskInfo (C) 2008-2026 hiyohiyo, MIT License - https://github.com/hiyohiyo/CrystalDiskInfo
 // Mesodisk runs the unmodified portable DiskInfo64.exe with /CopyExit, which writes DiskInfo.txt
 // next to the executable, then parses that report.
@@ -100,6 +100,7 @@ namespace Mesodisk
             {
                 if (candidate.PhysicalDriveId == disk.Number)
                 {
+                    Diag.Add("cdi", "Matched disk " + disk.Number.ToString(CultureInfo.InvariantCulture) + " to CDI (" + candidate.Index.ToString("00", CultureInfo.InvariantCulture) + ") by physical drive number.");
                     return candidate;
                 }
             }
@@ -111,6 +112,7 @@ namespace Mesodisk
                     string letters = candidate.Field("Drive Letter");
                     if (letters.IndexOf(driveLetter, StringComparison.OrdinalIgnoreCase) >= 0)
                     {
+                        Diag.Add("cdi", "Matched by drive letter " + driveLetter + " to CDI (" + candidate.Index.ToString("00", CultureInfo.InvariantCulture) + ").");
                         return candidate;
                     }
                 }
@@ -122,11 +124,13 @@ namespace Mesodisk
                 {
                     if (String.Equals(candidate.Field("Serial Number").Trim(), disk.SerialNumber.Trim(), StringComparison.OrdinalIgnoreCase))
                     {
+                        Diag.Add("cdi", "Matched by serial number to CDI (" + candidate.Index.ToString("00", CultureInfo.InvariantCulture) + ").");
                         return candidate;
                     }
                 }
             }
 
+            Diag.Add("cdi", "No CDI entry matched disk " + disk.Number.ToString(CultureInfo.InvariantCulture) + " (letter '" + driveLetter + "', serial '" + disk.SerialNumber + "').");
             return null;
         }
     }
@@ -487,6 +491,8 @@ namespace Mesodisk
             {
             }
 
+            Diag.Add("cdi", "Running " + exe + " /CopyExit (version " + Version + ")");
+            Stopwatch watch = Stopwatch.StartNew();
             ProcessStartInfo info = new ProcessStartInfo(exe, "/CopyExit");
             info.WorkingDirectory = directory;
             info.UseShellExecute = false;
@@ -496,6 +502,7 @@ namespace Mesodisk
             {
                 if (!process.WaitForExit(timeoutSeconds * 1000))
                 {
+                    Diag.Add("cdi", "Timed out after " + timeoutSeconds.ToString(CultureInfo.InvariantCulture) + " s; killing.");
                     try { process.Kill(); } catch { }
                     error = "CrystalDiskInfo did not finish within " + timeoutSeconds.ToString(CultureInfo.InvariantCulture) + " seconds.";
                     return null;
@@ -509,7 +516,16 @@ namespace Mesodisk
             }
 
             string text = File.ReadAllText(txt, Encoding.UTF8);
-            return CdiParser.Parse(text);
+            CdiReport report = CdiParser.Parse(text);
+            Diag.Add("cdi", "Finished in " + watch.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture) + " ms; DiskInfo.txt " + text.Length.ToString(CultureInfo.InvariantCulture) + " chars; " + report.Disks.Count.ToString(CultureInfo.InvariantCulture) + " disk(s):");
+            foreach (CdiDisk d in report.Disks)
+            {
+                Diag.Add("cdi", "   (" + d.Index.ToString("00", CultureInfo.InvariantCulture) + ") phys " + d.PhysicalDriveId.ToString(CultureInfo.InvariantCulture) + " | " + d.Title +
+                    " | serial '" + d.Field("Serial Number") + "' | letters '" + d.Field("Drive Letter") + "' | " + d.Field("Interface") + " | " + d.Field("Health Status") +
+                    " | " + d.Attributes.Count.ToString(CultureInfo.InvariantCulture) + " attrs");
+            }
+
+            return report;
         }
 
         private static void PrepareIni(string ini)

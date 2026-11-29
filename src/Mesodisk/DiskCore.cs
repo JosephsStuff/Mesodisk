@@ -298,8 +298,9 @@ namespace Mesodisk
                     }
                 }
             }
-            catch
+            catch (Exception ex)
             {
+                Diag.Error("volume", "MSFT_Partition query for disk " + diskNumber.ToString(CultureInfo.InvariantCulture), ex);
             }
 
             if (letters.Count == 0)
@@ -337,8 +338,9 @@ namespace Mesodisk
                         return summary;
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
+                    Diag.Error("volume", "reading drive " + letter, ex);
                 }
             }
 
@@ -349,9 +351,19 @@ namespace Mesodisk
         {
             VolumeSummary summary = null;
             DateTime deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds);
+            int attempt = 0;
+            string last = "";
             while (DateTime.UtcNow < deadline)
             {
+                attempt++;
                 summary = GetVolume(diskNumber);
+                string now = Diag.DescribeVolume(summary);
+                if (now != last)
+                {
+                    Diag.Add("volume", "Disk " + diskNumber.ToString(CultureInfo.InvariantCulture) + " poll " + attempt.ToString(CultureInfo.InvariantCulture) + ": " + now);
+                    last = now;
+                }
+
                 if (summary.Ready)
                 {
                     return summary;
@@ -360,6 +372,7 @@ namespace Mesodisk
                 Thread.Sleep(1000);
             }
 
+            Diag.Add("volume", "Disk " + diskNumber.ToString(CultureInfo.InvariantCulture) + " no ready volume after " + timeoutSeconds.ToString(CultureInfo.InvariantCulture) + " s (" + attempt.ToString(CultureInfo.InvariantCulture) + " polls).");
             return summary ?? new VolumeSummary();
         }
 
@@ -1198,6 +1211,10 @@ namespace Mesodisk
 
             result.Volume = volume;
             result.Verified = volume.Ready && FileSystemMatches(volume.FileSystem, fileSystem);
+            Diag.Add("format", "Checks: prep-error " + LooksLikeDiskPartError(prep.Output + prep.Error) +
+                ", main exit " + main.ExitCode.ToString(CultureInfo.InvariantCulture) +
+                ", main says-formatted " + diskpartSaysFormatted + ", main error-text " + LooksLikeDiskPartError(mainText) +
+                " ('" + FirstErrorLine(mainText) + "'), volume verified " + result.Verified + " -> " + Diag.DescribeVolume(volume));
             result.Output = output.ToString();
 
             if (result.Verified)
@@ -1228,6 +1245,9 @@ namespace Mesodisk
                 }
             }
 
+            Diag.Add("format", "RESULT: " + (result.Success ? "SUCCESS" : "FAILED") + (result.Verified ? " (verified)" : " (not verified)") +
+                (String.IsNullOrEmpty(result.FailureReason) ? "" : " reason: " + result.FailureReason) +
+                (result.Warnings.Count > 0 ? " warnings: " + String.Join(" | ", result.Warnings.ToArray()) : ""));
             return result;
         }
 
@@ -1283,11 +1303,14 @@ namespace Mesodisk
                 info.RedirectStandardError = true;
                 info.CreateNoWindow = true;
 
+                Diag.Block("diskpart", "Running script:", script);
+                Stopwatch watch = Stopwatch.StartNew();
                 using (Process process = Process.Start(info))
                 {
                     string output = process.StandardOutput.ReadToEnd();
                     string error = process.StandardError.ReadToEnd();
                     process.WaitForExit();
+                    Diag.Block("diskpart", "Exit code " + process.ExitCode.ToString(CultureInfo.InvariantCulture) + " after " + watch.ElapsedMilliseconds.ToString(CultureInfo.InvariantCulture) + " ms. Output:", output + (String.IsNullOrEmpty(error) ? "" : "\n[stderr]\n" + error));
                     return new ProcessResult(process.ExitCode, output, error);
                 }
             }
