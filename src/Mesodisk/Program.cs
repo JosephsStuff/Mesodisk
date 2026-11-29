@@ -2087,6 +2087,10 @@ namespace Mesodisk
                 }
             }
 
+            DateTime eventsSince = r != null ? r.Started.AddSeconds(-30) : (busy ? DateTime.Now.AddMinutes(-10) : DateTime.Now.AddMinutes(-15));
+            b.AppendLine("---- Windows System events (disk / USB / storage) since " + eventsSince.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + " ----");
+            b.AppendLine(Diag.SystemEvents(eventsSince));
+            b.AppendLine();
             b.AppendLine("---- Recent session events ----");
             b.AppendLine(Diag.SessionTail(80));
             b.AppendLine("==================== END OF REPORT ====================");

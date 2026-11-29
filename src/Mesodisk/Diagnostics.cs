@@ -1,4 +1,4 @@
-// Mesodisk - diagnostics log used for the Debug report tab.
+﻿// Mesodisk - diagnostics log used for the Debug report tab.
 // Everything Mesodisk does to a disk is recorded here so a failure can be pasted and diagnosed.
 using System;
 using System.Collections.Generic;
@@ -174,6 +174,60 @@ namespace Mesodisk
             {
                 return "";
             }
+        }
+
+        // Windows System event log entries about disks/USB/storage since a time (resets, surprise removals, VDS errors).
+        public static string SystemEvents(DateTime since)
+        {
+            StringBuilder b = new StringBuilder();
+            string[] interesting = { "disk", "usb", "uasp", "stor", "partmgr", "volmgr", "kernel-pnp", "ntfs", "exfat", "fastfat", "vds", "virtual disk", "volsnap", "kernel-power" };
+            try
+            {
+                using (System.Diagnostics.EventLog log = new System.Diagnostics.EventLog("System"))
+                {
+                    int count = log.Entries.Count;
+                    List<string> lines = new List<string>();
+                    for (int i = count - 1; i >= 0 && lines.Count < 60; i--)
+                    {
+                        System.Diagnostics.EventLogEntry entry;
+                        try { entry = log.Entries[i]; } catch { continue; }
+                        if (entry.TimeGenerated < since)
+                        {
+                            break;
+                        }
+
+                        string source = (entry.Source ?? "").ToLowerInvariant();
+                        bool match = false;
+                        foreach (string word in interesting)
+                        {
+                            if (source.Contains(word)) { match = true; break; }
+                        }
+
+                        if (!match)
+                        {
+                            continue;
+                        }
+
+                        string message = (entry.Message ?? "").Replace("\r", " ").Replace("\n", " ");
+                        if (message.Length > 300)
+                        {
+                            message = message.Substring(0, 300) + "…";
+                        }
+
+                        lines.Add(entry.TimeGenerated.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + " " + entry.EntryType + " " + entry.Source +
+                            " id " + (entry.InstanceId & 0xFFFF).ToString(CultureInfo.InvariantCulture) + ": " + message);
+                    }
+
+                    lines.Reverse();
+                    b.Append(lines.Count == 0 ? "(no disk/USB/storage events since " + since.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + ")" : String.Join("\r\n", lines.ToArray()));
+                }
+            }
+            catch (Exception ex)
+            {
+                b.Append("Could not read the System event log: " + ex.Message);
+            }
+
+            return b.ToString();
         }
 
         public static string LogFolder()
