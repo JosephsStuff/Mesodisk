@@ -1,4 +1,4 @@
-// Mesodisk - disk detection, safety gates, formatting and fallback health.
+﻿// Mesodisk - disk detection, safety gates, formatting and fallback health.
 // Ported from SSD Checker (same author); logic kept, small additions marked "Mesodisk:".
 using System;
 using System.Collections.Generic;
@@ -62,9 +62,13 @@ namespace Mesodisk
     internal sealed class FormatResult
     {
         public bool Success;
+        public bool Verified;            // the new volume was found and has the requested file system
         public string FileSystem;
         public string Output;
         public bool FallbackUsed;
+        public string FailureReason = "";
+        public readonly List<string> Warnings = new List<string>();
+        public VolumeSummary Volume = new VolumeSummary();
     }
 
     internal sealed class VolumeSummary
@@ -1148,31 +1152,120 @@ namespace Mesodisk
 
     internal static class DiskFormatter
     {
+        // Formats the disk, then decides success by inspecting the new volume rather than by
+        // searching diskpart's text (optional steps can print harmless errors on some USB bridges).
         public static FormatResult FormatDisk(int diskNumber, string fileSystem, string partitionStyle, string label)
         {
-            string script = BuildDiskPartScript(diskNumber, fileSystem, partitionStyle, label);
-            ProcessResult process = RunDiskPart(script);
-
+            string disk = "select disk " + diskNumber.ToString(CultureInfo.InvariantCulture);
             FormatResult result = new FormatResult();
             result.FileSystem = fileSystem;
-            result.Output = process.Output + process.Error;
-            result.Success = process.ExitCode == 0 && !LooksLikeDiskPartError(result.Output);
-            return result;
-        }
+            StringBuilder output = new StringBuilder();
 
-        private static string BuildDiskPartScript(int diskNumber, string fileSystem, string partitionStyle, string label)
-        {
+            // 1. Optional preparation. Errors here are expected on some enclosures and are only warnings.
+            ProcessResult prep = RunDiskPart(disk + "\r\nattributes disk clear readonly noerr\r\nonline disk noerr\r\nexit\r\n");
+            AppendSection(output, "Prepare disk", prep);
+            if (LooksLikeDiskPartError(prep.Output + prep.Error))
+            {
+                result.Warnings.Add("Clearing read-only / bringing the disk online reported an error (often harmless on USB enclosures): " + FirstErrorLine(prep.Output + prep.Error));
+            }
+
+            // 2. Erase, partition and format.
             StringBuilder script = new StringBuilder();
-            script.AppendLine("select disk " + diskNumber.ToString(CultureInfo.InvariantCulture));
-            script.AppendLine("attributes disk clear readonly noerr");
-            script.AppendLine("online disk noerr");
+            script.AppendLine(disk);
             script.AppendLine("clean");
             script.AppendLine("convert " + partitionStyle.ToLowerInvariant());
             script.AppendLine("create partition primary");
             script.AppendLine("format fs=" + fileSystem.ToLowerInvariant() + " quick label=\"" + label.Replace("\"", "") + "\"");
-            script.AppendLine("assign");
             script.AppendLine("exit");
-            return script.ToString();
+            ProcessResult main = RunDiskPart(script.ToString());
+            AppendSection(output, "Erase and format", main);
+            string mainText = main.Output + main.Error;
+            bool diskpartSaysFormatted = mainText.IndexOf("successfully formatted", StringComparison.OrdinalIgnoreCase) >= 0;
+            bool diskpartLooksClean = main.ExitCode == 0 && !LooksLikeDiskPartError(mainText);
+
+            // 3. Wait for Windows to mount the volume; assign a letter ourselves only if it doesn't.
+            VolumeSummary volume = DiskService.WaitForVolume(diskNumber, 10);
+            if (String.IsNullOrEmpty(volume.DriveLetter))
+            {
+                ProcessResult assign = RunDiskPart(disk + "\r\nselect partition 1\r\nassign\r\nexit\r\n");
+                AppendSection(output, "Assign drive letter", assign);
+                volume = DiskService.WaitForVolume(diskNumber, 15);
+                if (String.IsNullOrEmpty(volume.DriveLetter))
+                {
+                    result.Warnings.Add("No drive letter could be assigned to the new volume.");
+                }
+            }
+
+            result.Volume = volume;
+            result.Verified = volume.Ready && FileSystemMatches(volume.FileSystem, fileSystem);
+            result.Output = output.ToString();
+
+            if (result.Verified)
+            {
+                result.Success = true;
+                if (!diskpartSaysFormatted && !diskpartLooksClean)
+                {
+                    result.Warnings.Add("diskpart reported an error, but the new " + volume.FileSystem + " volume is in place and readable.");
+                }
+            }
+            else if (volume.Ready)
+            {
+                result.Success = false;
+                result.FailureReason = "The volume is " + volume.FileSystem + ", not " + fileSystem + ". " + FirstErrorLine(mainText);
+            }
+            else if (diskpartSaysFormatted)
+            {
+                result.Success = true;
+                result.Warnings.Add("diskpart formatted the volume, but Mesodisk could not open it to confirm (no drive letter or not mounted yet).");
+            }
+            else
+            {
+                result.Success = false;
+                result.FailureReason = FirstErrorLine(mainText);
+                if (String.IsNullOrEmpty(result.FailureReason))
+                {
+                    result.FailureReason = "diskpart did not report a successful format and no readable volume was found.";
+                }
+            }
+
+            return result;
+        }
+
+        private static bool FileSystemMatches(string actual, string requested)
+        {
+            if (String.IsNullOrEmpty(actual))
+            {
+                return false;
+            }
+
+            // Windows reports FAT32 as "FAT32" and exFAT as "exFAT"; compare case-insensitively.
+            return String.Equals(actual.Trim(), requested.Trim(), StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void AppendSection(StringBuilder output, string title, ProcessResult process)
+        {
+            output.AppendLine("== " + title + " (exit code " + process.ExitCode.ToString(CultureInfo.InvariantCulture) + ") ==");
+            output.AppendLine((process.Output + process.Error).Trim());
+            output.AppendLine();
+        }
+
+        public static string FirstErrorLine(string text)
+        {
+            if (String.IsNullOrEmpty(text))
+            {
+                return "";
+            }
+
+            foreach (string line in text.Replace("\r", "").Split('\n'))
+            {
+                string trimmed = line.Trim();
+                if (trimmed.Length > 0 && LooksLikeDiskPartError(trimmed))
+                {
+                    return trimmed;
+                }
+            }
+
+            return "";
         }
 
         private static ProcessResult RunDiskPart(string script)
@@ -1210,7 +1303,7 @@ namespace Mesodisk
             }
         }
 
-        private static bool LooksLikeDiskPartError(string output)
+        public static bool LooksLikeDiskPartError(string output)
         {
             if (String.IsNullOrEmpty(output))
             {

@@ -1,4 +1,4 @@
-// Mesodisk - arm, insert, format, SMART check, repeat.
+﻿// Mesodisk - arm, insert, format, SMART check, repeat.
 // Combines SSD Checker (auto-formatter) with CrystalDiskInfo (SMART health).
 using System;
 using System.Collections.Generic;
@@ -1189,6 +1189,7 @@ namespace Mesodisk
 
                     result.FormatAttempted = true;
                     FormatResult format = DiskFormatter.FormatDisk(number, request.FileSystem, request.PartitionStyle, request.Label);
+                    // Only a real failure (wrong or unreadable file system) triggers the exFAT fallback.
                     if (!format.Success && request.Fallback && String.Equals(request.FileSystem, "FAT32", StringComparison.OrdinalIgnoreCase))
                     {
                         Step("FAT32 failed (common above 32 GB). Formatting as exFAT…");
@@ -1197,11 +1198,7 @@ namespace Mesodisk
                     }
 
                     result.Format = format;
-                    if (format.Success)
-                    {
-                        Step("Waiting for the new volume to mount…");
-                        result.Volume = DiskService.WaitForVolume(number, 25);
-                    }
+                    result.Volume = format.Volume; // FormatDisk already waited for and verified the new volume
                 }
 
                 if (!result.Volume.Ready)
@@ -1474,11 +1471,11 @@ namespace Mesodisk
             }
             else if (r.FormatAttempted && r.Format != null && r.Format.Success)
             {
-                outcome = "Formatted ✓" + (r.Format.FallbackUsed ? " (exFAT fallback)" : "");
+                outcome = "Formatted ✓" + (r.Format.FallbackUsed ? " (exFAT fallback)" : "") + (r.Format.Warnings.Count > 0 ? " (see notes)" : "");
             }
             else if (r.FormatAttempted)
             {
-                outcome = "FORMAT FAILED: " + FirstLine(r.Format != null ? r.Format.Output : r.Error);
+                outcome = "FORMAT FAILED: " + (r.Format != null && !String.IsNullOrEmpty(r.Format.FailureReason) ? r.Format.FailureReason : FirstLine(r.Format != null ? r.Format.Output : r.Error));
             }
             else
             {
@@ -1493,6 +1490,10 @@ namespace Mesodisk
             format.Add(new string[] { "Capacity", v.Ready ? DiskService.FormatBytes(v.TotalBytes) : "" });
             format.Add(new string[] { "Available", v.Ready ? DiskService.FormatBytes(v.FreeBytes) + (v.TotalBytes > 0 ? "  (" + (100.0 * v.FreeBytes / v.TotalBytes).ToString("0.#", CultureInfo.InvariantCulture) + " %)" : "") : "" });
             format.Add(new string[] { "Partition style", disk.PartitionStyle });
+            if (r.FormatAttempted && r.Format != null && r.Format.Warnings.Count > 0)
+            {
+                format.Add(new string[] { "Notes", String.Join(" ", r.Format.Warnings.ToArray()) });
+            }
             if (r.FormatAttempted)
             {
                 format.Add(new string[] { "Finished", r.Finished.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + "  (" + ((int)(r.Finished - r.Started).TotalSeconds).ToString(CultureInfo.InvariantCulture) + " s)" });
@@ -1593,6 +1594,11 @@ namespace Mesodisk
             if (r.FormatAttempted && r.Format != null && !String.IsNullOrEmpty(r.Format.Output))
             {
                 report.AppendLine();
+                foreach (string warning in r.Format.Warnings)
+                {
+                    report.AppendLine("Note: " + warning);
+                }
+
                 report.AppendLine("-- DiskPart output ----------------------------------------------------------");
                 report.AppendLine(r.Format.Output.Trim());
             }
@@ -1607,7 +1613,11 @@ namespace Mesodisk
             {
                 AddLog(r.Format.Success
                     ? disk + " formatted as " + r.Format.FileSystem + (r.Format.FallbackUsed ? " (fallback)" : "") + ", " + r.Volume.DriveLetter + " \"" + r.Volume.Label + "\", " + DiskService.FormatBytes(r.Volume.FreeBytes) + " free."
-                    : disk + " FORMAT FAILED: " + Collapse(r.Format.Output));
+                    : disk + " FORMAT FAILED: " + (String.IsNullOrEmpty(r.Format.FailureReason) ? Collapse(r.Format.Output) : r.Format.FailureReason));
+                foreach (string warning in r.Format.Warnings)
+                {
+                    AddLog(disk + " note: " + warning);
+                }
             }
             else if (!String.IsNullOrEmpty(r.SkipReason) && !r.Request.IsRescan)
             {
