@@ -74,6 +74,13 @@ namespace Mesodisk
         }
     }
 
+    internal sealed class DiskGoneException : Exception
+    {
+        public DiskGoneException(string message) : base(message)
+        {
+        }
+    }
+
     internal sealed class JobRequest
     {
         public DiskInfo Disk;
@@ -264,6 +271,7 @@ namespace Mesodisk
         private readonly Dictionary<int, DateTime> formattedUntil = new Dictionary<int, DateTime>();
         private readonly Dictionary<int, DateTime> cooldownUntil = new Dictionary<int, DateTime>();
         private readonly List<int> pending = new List<int>();
+        private readonly Dictionary<string, DateTime> droppedUntil = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
         private readonly bool isAdmin;
         private readonly string smartCtlPath;
@@ -614,6 +622,7 @@ namespace Mesodisk
             FormClosing += MainForm_FormClosing;
 
             ShowTab(smartTabButton);
+            LoadSettings();
             ResetResultCards(null, "No disk processed yet.");
         }
 
@@ -935,6 +944,7 @@ namespace Mesodisk
             }
 
             labelBox.Text = label;
+            SaveSettings();
             armed = true;
             disarmNote = "";
             lastActivity = DateTime.Now;
@@ -1098,6 +1108,17 @@ namespace Mesodisk
             }
         }
 
+        private bool RecentlyDropped(DiskInfo disk)
+        {
+            DateTime until;
+            if (droppedUntil.TryGetValue(DiskService.GetDiskKey(disk), out until) && DateTime.Now < until)
+            {
+                return true;
+            }
+
+            return !String.IsNullOrWhiteSpace(disk.SerialNumber) && droppedUntil.TryGetValue("serial:" + disk.SerialNumber.Trim(), out until) && DateTime.Now < until;
+        }
+
         private bool RecentlyFormatted(int number)
         {
             DateTime until;
@@ -1154,6 +1175,10 @@ namespace Mesodisk
                 else if (!armed)
                 {
                     request.SkipReason = "Not formatted: Mesodisk was disarmed. S.M.A.R.T. check only.";
+                }
+                else if (RecentlyDropped(disk))
+                {
+                    request.SkipReason = "Not formatted automatically: this disk disconnected during its last format attempt. Check the cable, port or enclosure, then use \"Format this disk now\".";
                 }
                 else
                 {
@@ -1246,13 +1271,19 @@ namespace Mesodisk
                     }
 
                     result.FormatAttempted = true;
-                    FormatResult format = DiskFormatter.FormatDisk(number, request.FileSystem, request.PartitionStyle, request.Label);
-                    // Only a real failure (wrong or unreadable file system) triggers the exFAT fallback.
-                    if (!format.Success && request.Fallback && String.Equals(request.FileSystem, "FAT32", StringComparison.OrdinalIgnoreCase))
+                    FormatResult format = DiskFormatter.FormatDisk(request.Disk, request.FileSystem, request.PartitionStyle, request.Label);
+                    // Only a real failure on a disk that is still connected triggers the exFAT fallback.
+                    if (!format.Success && !format.Disconnected && request.Fallback && String.Equals(request.FileSystem, "FAT32", StringComparison.OrdinalIgnoreCase))
                     {
                         Step("FAT32 failed (common above 32 GB). Formatting as exFAT…");
-                        format = DiskFormatter.FormatDisk(number, "exFAT", request.PartitionStyle, request.Label);
+                        format = DiskFormatter.FormatDisk(request.Disk, "exFAT", request.PartitionStyle, request.Label);
                         format.FallbackUsed = format.Success;
+                    }
+
+                    if (format.Disconnected)
+                    {
+                        result.Format = format;
+                        throw new DiskGoneException(format.FailureReason);
                     }
 
                     result.Format = format;
@@ -1300,6 +1331,10 @@ namespace Mesodisk
                     result.Fallback = HealthService.GetDiskHealth(result.After, smartCtlPath);
                 }
             }
+            catch (DiskGoneException gone)
+            {
+                Diag.Add("job", "Stopped: " + gone.Message);
+            }
             catch (Exception ex)
             {
                 result.Error = ex.Message;
@@ -1338,6 +1373,17 @@ namespace Mesodisk
             if (result.FormatAttempted)
             {
                 formattedUntil[number] = DateTime.Now.AddSeconds(30);
+            }
+
+            if (result.Format != null && result.Format.Disconnected)
+            {
+                // If this drive reconnects, check it but don't erase it again automatically.
+                DateTime until = DateTime.Now.AddMinutes(10);
+                droppedUntil[DiskService.GetDiskKey(result.Disk)] = until;
+                if (!String.IsNullOrWhiteSpace(result.Disk.SerialNumber))
+                {
+                    droppedUntil["serial:" + result.Disk.SerialNumber.Trim()] = until;
+                }
             }
 
             // Absorb any identity change caused by formatting so the same disk is not picked up again.
@@ -1807,6 +1853,69 @@ namespace Mesodisk
                 "     This session: " + checkedCount.ToString(CultureInfo.InvariantCulture) + " checked, " + formattedCount.ToString(CultureInfo.InvariantCulture) + " formatted" +
                 "     Queue: " + pending.Count.ToString(CultureInfo.InvariantCulture) +
                 (String.IsNullOrEmpty(smartCtlPath) ? "" : "     smartctl fallback ✓");
+        }
+
+        // ------------------------------------------------------------------ Settings (remembered between runs)
+
+        private static string SettingsPath()
+        {
+            return System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Mesodisk", "settings.txt");
+        }
+
+        private void LoadSettings()
+        {
+            try
+            {
+                string path = SettingsPath();
+                if (!System.IO.File.Exists(path))
+                {
+                    return;
+                }
+
+                foreach (string line in System.IO.File.ReadAllLines(path))
+                {
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0)
+                    {
+                        continue;
+                    }
+
+                    string key = line.Substring(0, eq).Trim();
+                    string value = line.Substring(eq + 1).Trim();
+                    if (key == "FileSystem" && fileSystemCombo.Items.Contains(value)) fileSystemCombo.SelectedItem = value;
+                    else if (key == "Label" && value.Length > 0) labelBox.Text = value;
+                    else if (key == "Partition" && partitionCombo.Items.Contains(value)) partitionCombo.SelectedItem = value;
+                    else if (key == "Fallback") fallbackCheck.Checked = value == "1";
+                    else if (key == "UsbOnly") usbOnlyCheck.Checked = value == "1";
+                }
+
+                Diag.Add("settings", "Loaded " + path + ": fs " + SelectedFileSystem() + ", label '" + labelBox.Text + "'");
+            }
+            catch (Exception ex)
+            {
+                Diag.Error("settings", "load", ex);
+            }
+        }
+
+        private void SaveSettings()
+        {
+            try
+            {
+                string path = SettingsPath();
+                System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path));
+                System.IO.File.WriteAllLines(path, new string[]
+                {
+                    "FileSystem=" + SelectedFileSystem(),
+                    "Label=" + labelBox.Text,
+                    "Partition=" + Convert.ToString(partitionCombo.SelectedItem, CultureInfo.InvariantCulture),
+                    "Fallback=" + (fallbackCheck.Checked ? "1" : "0"),
+                    "UsbOnly=" + (usbOnlyCheck.Checked ? "1" : "0")
+                });
+            }
+            catch (Exception ex)
+            {
+                Diag.Error("settings", "save", ex);
+            }
         }
 
         // ------------------------------------------------------------------ Debug report

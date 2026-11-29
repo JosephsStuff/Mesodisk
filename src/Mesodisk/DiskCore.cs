@@ -66,6 +66,7 @@ namespace Mesodisk
         public string FileSystem;
         public string Output;
         public bool FallbackUsed;
+        public bool Disconnected;        // the disk vanished or changed identity: stop, never retry blindly
         public string FailureReason = "";
         public readonly List<string> Warnings = new List<string>();
         public VolumeSummary Volume = new VolumeSummary();
@@ -1167,12 +1168,20 @@ namespace Mesodisk
     {
         // Formats the disk, then decides success by inspecting the new volume rather than by
         // searching diskpart's text (optional steps can print harmless errors on some USB bridges).
-        public static FormatResult FormatDisk(int diskNumber, string fileSystem, string partitionStyle, string label)
+        public static FormatResult FormatDisk(DiskInfo expected, string fileSystem, string partitionStyle, string label)
         {
+            int diskNumber = expected.Number;
             string disk = "select disk " + diskNumber.ToString(CultureInfo.InvariantCulture);
             FormatResult result = new FormatResult();
             result.FileSystem = fileSystem;
             StringBuilder output = new StringBuilder();
+
+            // Never run "select disk N" + clean unless disk N is still the disk we were asked to format.
+            string identity = CheckSameDisk(expected);
+            if (identity.Length > 0)
+            {
+                return Disconnected(result, output, "Before preparing: " + identity);
+            }
 
             // 1. Optional preparation. Errors here are expected on some enclosures and are only warnings.
             ProcessResult prep = RunDiskPart(disk + "\r\nattributes disk clear readonly noerr\r\nonline disk noerr\r\nexit\r\n");
@@ -1190,15 +1199,36 @@ namespace Mesodisk
             script.AppendLine("create partition primary");
             script.AppendLine("format fs=" + fileSystem.ToLowerInvariant() + " quick label=\"" + label.Replace("\"", "") + "\"");
             script.AppendLine("exit");
+            identity = CheckSameDisk(expected);
+            if (identity.Length > 0)
+            {
+                return Disconnected(result, output, "Before erasing: " + identity + " Nothing was erased.");
+            }
+
             ProcessResult main = RunDiskPart(script.ToString());
             AppendSection(output, "Erase and format", main);
             string mainText = main.Output + main.Error;
             bool diskpartSaysFormatted = mainText.IndexOf("successfully formatted", StringComparison.OrdinalIgnoreCase) >= 0;
             bool diskpartLooksClean = main.ExitCode == 0 && !LooksLikeDiskPartError(mainText);
 
+            // 0x800701B1 ERROR_DEVICE_NOT_CONNECTED: the drive dropped off the bus (USB reset/power) mid-format.
+            if (main.ExitCode == unchecked((int)0x800701B1) ||
+                mainText.IndexOf("device which does not exist", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                CheckSameDisk(expected).Length > 0)
+            {
+                string reason = "The disk disconnected from the PC during formatting (Windows: \"" + FirstErrorLine(mainText) + "\"). " +
+                    "This is the drive, its USB enclosure, cable, port or power dropping out under load, not a Mesodisk check.";
+                if (String.Equals(fileSystem, "FAT32", StringComparison.OrdinalIgnoreCase) && expected.Size > 32UL * 1024 * 1024 * 1024)
+                {
+                    reason += " FAT32 on a disk this large writes very large allocation tables; exFAT is much lighter.";
+                }
+
+                return Disconnected(result, output, reason);
+            }
+
             // 3. Wait for Windows to mount the volume; assign a letter ourselves only if it doesn't.
             VolumeSummary volume = DiskService.WaitForVolume(diskNumber, 10);
-            if (String.IsNullOrEmpty(volume.DriveLetter))
+            if (String.IsNullOrEmpty(volume.DriveLetter) && CheckSameDisk(expected).Length == 0)
             {
                 ProcessResult assign = RunDiskPart(disk + "\r\nselect partition 1\r\nassign\r\nexit\r\n");
                 AppendSection(output, "Assign drive letter", assign);
@@ -1248,6 +1278,40 @@ namespace Mesodisk
             Diag.Add("format", "RESULT: " + (result.Success ? "SUCCESS" : "FAILED") + (result.Verified ? " (verified)" : " (not verified)") +
                 (String.IsNullOrEmpty(result.FailureReason) ? "" : " reason: " + result.FailureReason) +
                 (result.Warnings.Count > 0 ? " warnings: " + String.Join(" | ", result.Warnings.ToArray()) : ""));
+            return result;
+        }
+
+        // "" when disk N is still the expected disk; otherwise why not. After clean/convert Windows may report a
+        // new UniqueId, so serial + size also count as the same disk.
+        public static string CheckSameDisk(DiskInfo expected)
+        {
+            DiskInfo now = null;
+            try { now = DiskService.FindDisk(expected.Number); } catch (Exception ex) { Diag.Error("format", "identity check", ex); }
+            if (now == null)
+            {
+                Diag.Add("format", "Identity check: disk " + expected.Number.ToString(CultureInfo.InvariantCulture) + " is no longer present.");
+                return "Disk " + expected.Number.ToString(CultureInfo.InvariantCulture) + " is no longer connected.";
+            }
+
+            bool sameKey = String.Equals(DiskService.GetDiskKey(now), DiskService.GetDiskKey(expected), StringComparison.OrdinalIgnoreCase);
+            bool sameSerial = !String.IsNullOrWhiteSpace(expected.SerialNumber) &&
+                String.Equals((now.SerialNumber ?? "").Trim(), expected.SerialNumber.Trim(), StringComparison.OrdinalIgnoreCase) && now.Size == expected.Size;
+            if (sameKey || sameSerial)
+            {
+                return "";
+            }
+
+            Diag.Add("format", "Identity check FAILED: expected " + Diag.DescribeDisk(expected) + " but found " + Diag.DescribeDisk(now));
+            return "Disk " + expected.Number.ToString(CultureInfo.InvariantCulture) + " is now a different disk (" + now.FriendlyName + ").";
+        }
+
+        private static FormatResult Disconnected(FormatResult result, StringBuilder output, string reason)
+        {
+            result.Success = false;
+            result.Disconnected = true;
+            result.FailureReason = reason;
+            result.Output = output.ToString();
+            Diag.Add("format", "RESULT: STOPPED (disk disconnected or changed): " + reason);
             return result;
         }
 
